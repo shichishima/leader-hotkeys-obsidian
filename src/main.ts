@@ -2,10 +2,13 @@ import {
   App,
   Modal,
   Notice,
+  Platform,
   Plugin,
   PluginSettingTab,
   Setting,
 } from 'obsidian';
+import { exec } from 'child_process';
+import { existsSync } from 'fs';
 
 // region  Type Shims
 interface ObsidianCommand {
@@ -433,10 +436,114 @@ class MatchMachine implements StateMachine<KeyPress, MatchState> {
   };
 }
 
+// region IME override (macOS only)
+// A key sequence like "Ctrl-m w" can't block IME composition via
+// event.preventDefault() -- confirmed live that Chromium's composition
+// pipeline (compositionstart/beforeinput('insertCompositionText',
+// cancelable:false)/input) proceeds regardless of whether the triggering
+// keydown was defaultPrevented. An earlier attempt denied the IME a target
+// by blurring the focused element for the sequence's duration, but that
+// also turned off Obsidian's Live Preview "reveal raw syntax while
+// focused" rendering for that instant (e.g. a heading's own "# " flickers
+// out and back in) -- confirmed live as a real, not just cosmetic,
+// regression, with no known way to suppress IME on a focused contenteditable
+// without a DOM blur (no CSS/web-platform API for that exists on desktop
+// Chromium).
+//
+// Switching the OS's OWN input source for the sequence's duration instead
+// avoids touching focus entirely, so there's nothing for Live Preview to
+// react to. Requires the `macism` CLI (https://github.com/laishulu/macism,
+// `brew tap laishulu/macism && brew install macism`) -- optional: silently
+// disables itself if unavailable, on a different OS, or on mobile (no
+// child_process there).
+const IME_OVERRIDE_SOURCE = 'com.apple.keylayout.ABC';
+
+// Obsidian.app is launched as a GUI app (Finder/Dock/Spotlight), not from a
+// shell -- its own process.env.PATH is the minimal system default and does
+// NOT include Homebrew's install prefix (confirmed live: execSync('macism')
+// failed with "command not found" despite `which macism` resolving fine in
+// a real terminal). Resolve a few known Homebrew prefixes directly instead
+// of relying on PATH.
+const MACISM_CANDIDATES = [
+  '/opt/homebrew/bin/macism', // Apple Silicon
+  '/usr/local/bin/macism', // Intel
+];
+
+function resolveMacismPath(): string | null {
+  for (const candidate of MACISM_CANDIDATES) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+class ImeOverride {
+  private previousSource: string | null = null;
+  private available: boolean;
+  private readonly macismPath: string | null;
+  // Guards against re-triggering engage() while the previous call's async
+  // chain is still in flight (e.g. a 3+ key sequence re-enters Flow on
+  // every intermediate keypress).
+  private pending = false;
+
+  public constructor() {
+    this.macismPath = Platform.isDesktopApp && process.platform === 'darwin' ? resolveMacismPath() : null;
+    this.available = this.macismPath !== null;
+  }
+
+  // Switches the OS input source to a plain ASCII layout, remembering
+  // whatever was active so release() can restore it. No-op if already
+  // engaged (nested calls across a multi-key sequence), unavailable, or
+  // already on an ASCII layout.
+  //
+  // Async, not execSync: a synchronous call here blocked the keydown
+  // handler for ~160ms (DevTools flagged it as a "Violation") -- confirmed
+  // live that blocking the main thread for that long is enough on its own
+  // to visibly disrupt Obsidian's Live Preview rendering (the same "a
+  // heading's raw '# ' flickers" symptom the earlier blur-based attempt
+  // had), independent of any focus change. The window between physically
+  // pressing the leader key and the next key is normally well over
+  // engage()'s own real latency (tens of ms), so firing it without
+  // waiting is the right trade.
+  public engage(): void {
+    if (!this.available || this.previousSource !== null || this.pending) return;
+    this.pending = true;
+    exec(this.macismPath as string, { timeout: 500 }, (err, stdout) => {
+      this.pending = false;
+      if (err) {
+        writeConsole(`macism unavailable, disabling IME override: ${err}`);
+        this.available = false;
+        return;
+      }
+      const current = stdout.toString().trim();
+      if (current === IME_OVERRIDE_SOURCE) return;
+      this.previousSource = current;
+      exec(`${this.macismPath} ${IME_OVERRIDE_SOURCE}`, (err2) => {
+        if (err2) writeConsole(`Failed to switch to ${IME_OVERRIDE_SOURCE}: ${err2}`);
+      });
+    });
+  }
+
+  // Restores whatever input source was active before engage(). Async and
+  // best-effort -- not time-critical (the matched command has already run
+  // by the time this is called), and switching INTO a language input
+  // method is the slower of macism's two directions (confirmed live,
+  // ~250ms vs ~30-50ms switching to a plain keyboard layout).
+  public release(): void {
+    if (!this.previousSource) return;
+    const toRestore = this.previousSource;
+    this.previousSource = null;
+    exec(`${this.macismPath} ${toRestore}`, (err) => {
+      if (err) writeConsole(`Failed to restore input source ${toRestore}: ${err}`);
+    });
+  }
+}
+// endregion
+
 class MatchHandler {
   private trie: Trie<KeyMap>;
   private machine: MatchMachine;
   private readonly parent: LeaderHotkeys;
+  private readonly imeOverride = new ImeOverride();
 
   public constructor(parent: LeaderHotkeys) {
     this.parent = parent;
@@ -445,14 +552,15 @@ class MatchHandler {
 
   public readonly handleKeyDown = (event: KeyboardEvent): void => {
     // Explicit abort: Escape always drops a mid-sequence match back to
-    // Initial without ever being evaluated against the trie. Swallowed
-    // outright (not just on a failed match) so the editor's own Escape
-    // handling doesn't also fire.
+    // Initial without ever being evaluated against the trie, and restores
+    // the IME override immediately. Swallowed outright (not just on a
+    // failed match) so the editor's own Escape handling doesn't also fire.
     if (
       event.key === 'Escape' &&
       this.machine.stateKind() !== MatchStateKind.Initial
     ) {
       this.machine.reset();
+      this.imeOverride.release();
       event.preventDefault();
       event.stopPropagation();
       return;
@@ -460,15 +568,30 @@ class MatchHandler {
 
     const keypress = KeyPress.fromEvent(event);
     const machineState = this.machine.advance(keypress);
+    const kind = this.machine.stateKind();
 
-    if (this.machine.stateKind() !== MatchStateKind.Initial) {
+    if (kind !== MatchStateKind.Initial) {
       event.preventDefault();
       event.stopPropagation();
+    }
 
-      if (machineState === MatchState.SuccessMatch) {
-        const keymap = this.machine.fullMatch();
-        this.emit(keymap);
-      }
+    // Reconcile the IME override against the CURRENT state, not the
+    // transition -- this also correctly covers MatchMachine's own internal
+    // Terminal -> reset-and-retry recursion for this same keypress (a new
+    // sequence can start on the very keypress that also concludes the
+    // previous one).
+    if (kind === MatchStateKind.Flow) {
+      this.imeOverride.engage();
+    } else {
+      // Restore BEFORE emit(): some commands may read IME/input-source
+      // state, and there's no reason to delay it once the sequence is
+      // resolved either way.
+      this.imeOverride.release();
+    }
+
+    if (kind !== MatchStateKind.Initial && machineState === MatchState.SuccessMatch) {
+      const keymap = this.machine.fullMatch();
+      this.emit(keymap);
     }
   };
 
