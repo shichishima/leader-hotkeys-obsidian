@@ -422,6 +422,15 @@ class MatchMachine implements StateMachine<KeyPress, MatchState> {
       ? MatchStateKind.Flow
       : MatchStateKind.Terminal;
   };
+
+  // Explicit abort (e.g. Escape mid-sequence): drop back to EmptyMatch
+  // without evaluating any keypress, independent of whatever the trie
+  // would otherwise do with it.
+  public reset = (): void => {
+    this.currentState = MatchState.EmptyMatch;
+    this.currentSequence = [];
+    this.currentMatches = [];
+  };
 }
 
 class MatchHandler {
@@ -435,6 +444,20 @@ class MatchHandler {
   }
 
   public readonly handleKeyDown = (event: KeyboardEvent): void => {
+    // Explicit abort: Escape always drops a mid-sequence match back to
+    // Initial without ever being evaluated against the trie. Swallowed
+    // outright (not just on a failed match) so the editor's own Escape
+    // handling doesn't also fire.
+    if (
+      event.key === 'Escape' &&
+      this.machine.stateKind() !== MatchStateKind.Initial
+    ) {
+      this.machine.reset();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
     const keypress = KeyPress.fromEvent(event);
     const machineState = this.machine.advance(keypress);
 
